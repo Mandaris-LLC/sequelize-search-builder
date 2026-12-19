@@ -438,7 +438,7 @@ export class WhereBuilder extends BuilderAbstract {
                     case 'startswith':
                         return { [Op.like]: `${this.escapeSearchQuery(filterValue)}%` };
                     case 'endswith':
-                        return { [Op.like]: `%${this.escapeSearchQuery(filterValue)}%` };
+                        return { [Op.like]: `%${this.escapeSearchQuery(filterValue)}` };
                     case 'notcontains':
                         return { [Op.notLike]: `%${this.escapeSearchQuery(filterValue)}%` };
                 }

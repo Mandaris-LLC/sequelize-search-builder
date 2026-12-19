@@ -410,7 +410,7 @@ class WhereBuilder extends builder_abstract_1.BuilderAbstract {
                     case 'startswith':
                         return { [sequelize_1.Op.like]: `${this.escapeSearchQuery(filterValue)}%` };
                     case 'endswith':
-                        return { [sequelize_1.Op.like]: `%${this.escapeSearchQuery(filterValue)}%` };
+                        return { [sequelize_1.Op.like]: `%${this.escapeSearchQuery(filterValue)}` };
                     case 'notcontains':
                         return { [sequelize_1.Op.notLike]: `%${this.escapeSearchQuery(filterValue)}%` };
                 }

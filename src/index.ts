@@ -6,3 +6,5 @@
  */
 
 export { SearchBuilder } from './search-builder'
+export { runSequelizeFilter } from './run-sequelize-filter'
+export type { GroupInfo, GroupItem, RunSequelizeFilterOptions, RunSequelizeFilterResult, SummaryInfo } from './run-sequelize-filter'

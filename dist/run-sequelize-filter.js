@@ -1,0 +1,219 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.runSequelizeFilter = void 0;
+const sequelize_1 = require("sequelize");
+/**
+ * Model.count() with two changes:
+ * - the count column is qualified with the model name when the model's scope has includes, not only when options.include is set
+ * - `keepOrder` keeps options.order, needed for grouped counts
+ */
+async function countRows(Model, _options, keepOrder = false) {
+    const options = sequelize_1.Utils.cloneDeep(_options);
+    if (options.hooks === undefined) {
+        options.hooks = true;
+    }
+    if (options.transaction === undefined && Model.sequelize.constructor._cls) {
+        const transaction = Model.sequelize.constructor._cls.get('transaction');
+        if (transaction) {
+            options.transaction = transaction;
+        }
+    }
+    options.raw = true;
+    if (options.hooks) {
+        await Model.runHooks('beforeCount', options);
+    }
+    let col = options.col || '*';
+    if (options.include || Model._scope?.include) {
+        col = `${Model.name}.${options.col || Model.primaryKeyField}`;
+    }
+    if (options.distinct && col === '*') {
+        col = Model.primaryKeyField;
+    }
+    options.plain = !options.group;
+    options.dataType = new sequelize_1.DataTypes.INTEGER();
+    options.includeIgnoreAttributes = false;
+    options.limit = null;
+    options.offset = null;
+    if (!keepOrder) {
+        options.order = null;
+    }
+    const result = await Model.aggregate(col, 'count', options);
+    if (Array.isArray(result)) {
+        return result.map((item) => ({ ...item, count: Number(item.count) }));
+    }
+    return result;
+}
+function buildGroupedData(groups, results, level = 0) {
+    const field = groups[level]?.field?.split('.').pop();
+    if (!field) {
+        return [];
+    }
+    const groupedMap = new Map();
+    for (const row of results) {
+        const key = String(row[field]);
+        if (!groupedMap.has(key)) {
+            groupedMap.set(key, []);
+        }
+        groupedMap.get(key).push(row);
+    }
+    const items = [];
+    for (const [key, groupRows] of groupedMap) {
+        const count = groupRows.reduce((sum, row) => sum + row.count, 0);
+        const summary = groupRows
+            .map((row) => row.summary || [])
+            .reduce((merged, current) => {
+            for (let i = 0; i < current.length; i++) {
+                merged[i] = (merged[i] || 0) + Number(current[i] || 0);
+            }
+            return merged;
+        }, []);
+        const item = { key, count: groups[level].isExpanded ? groupRows.length : count, summary, items: null };
+        if (groups[level].isExpanded && level + 1 < groups.length) {
+            item.items = buildGroupedData(groups, groupRows, level + 1);
+        }
+        items.push(item);
+    }
+    return items;
+}
+function sanitizeIncludes(includes = []) {
+    return includes.map((include) => {
+        const clean = { ...include, attributes: [] };
+        if (include.through) {
+            clean.through = { ...include.through, attributes: [] };
+        }
+        if (include.include) {
+            clean.include = sanitizeIncludes(include.include);
+        }
+        return clean;
+    });
+}
+function runGrouped(Model, options, groupInfo, summaryQueries) {
+    const { groups, summary: groupSummary } = groupInfo;
+    const { sequelize } = Model;
+    const findOptions = sequelize_1.Utils.cloneDeep(options);
+    findOptions.attributes = Object.values(groups).map((group) => sequelize.col(group.field));
+    Object.keys(groupSummary || {}).forEach((type, i) => {
+        const { field, function: fn } = groupSummary[type];
+        const column = fn == 'count' || options.distinct ? sequelize.fn('DISTINCT', sequelize.col(field)) : sequelize.col(field);
+        findOptions.attributes.push([sequelize.fn(fn, column), `__sum${i}`]);
+    });
+    findOptions.group = Object.values(groups).map((group) => sequelize.col(group.field));
+    findOptions.distinct = true;
+    if (findOptions.order && sequelize.options.dialect === 'postgres') {
+        // Postgres needs ordered columns to be aggregated when grouping: order by MAX(col) and pseudo-select it
+        const orderFlat = findOptions.order.flatMap((entry) => {
+            const last = entry[entry.length - 1];
+            const isDirection = typeof last === 'string' && ['asc', 'desc'].includes(last.toLowerCase());
+            const parts = isDirection ? entry.slice(0, -1) : entry;
+            const direction = isDirection ? last : 'asc';
+            return [parts.join('.'), direction];
+        });
+        findOptions.order = [];
+        orderFlat.forEach((currentValue, index) => {
+            if (index % 2 === 0 && currentValue) {
+                const nextValue = orderFlat[index + 1]?.toLowerCase();
+                findOptions.order.push([sequelize.fn('MAX', sequelize.col(currentValue)), nextValue]);
+                if (nextValue === 'desc') {
+                    findOptions.attributes.push(sequelize.fn('MAX', sequelize.col(currentValue)));
+                }
+                else if (nextValue === 'asc') {
+                    findOptions.attributes.push(sequelize.fn('MIN', sequelize.col(currentValue)));
+                }
+            }
+        });
+    }
+    findOptions.order = findOptions.order || [];
+    findOptions.order.splice(0, 0, ...Object.values(groups).map((group) => [sequelize.col(group.field), group.desc ? 'DESC' : 'ASC']));
+    const countAggregation = countRows(Model, findOptions, true).then((counts) => {
+        const groupsWithSummaries = counts.map((groupCount) => {
+            const summary = [];
+            const fields = Object.keys(groupCount)
+                .filter((key) => key.startsWith('__sum'))
+                .sort();
+            fields.forEach((field, i) => {
+                summary[i] = groupCount[field];
+                delete groupCount[field];
+            });
+            return { ...groupCount, summary };
+        });
+        return buildGroupedData(groups, groupsWithSummaries);
+    });
+    return Promise.all([countAggregation, summaryQueries]).then(([groupItems, summary]) => ({ groups: groupItems, summary }));
+}
+/**
+ * Runs the options built by SearchBuilder: rows with a correct total count under limit/offset, total summaries,
+ * and DevExtreme style grouping with group summaries.
+ *
+ * - `summary`: from `getSummaryQueries()`; one aggregate per entry, returned as an array in the same order
+ * - `groupInfo`: from `getGroupQuery()`; when set, returns `{ groups, summary }` instead of `{ rows, count, summary }`
+ * - `options.attributes` (from `getAttributes()`): selects and groups by only those columns, returns raw rows
+ */
+function runSequelizeFilter(SeqModel, options = {}, summary, groupInfo) {
+    const Model = SeqModel;
+    const __limit = Error.stackTraceLimit;
+    Error.stackTraceLimit = 100;
+    const __stack = new Error().stack;
+    Error.stackTraceLimit = __limit;
+    const summaryQueries = Promise.all(Object.keys(summary || {}).map((type) => Model.aggregate(summary[type].field, summary[type].function, {
+        where: options.where,
+        distinct: summary[type].function == 'count' || options.distinct,
+        logging: options.logging
+    })));
+    if (groupInfo?.groups) {
+        return runGrouped(Model, options, groupInfo, summaryQueries);
+    }
+    const findOptions = sequelize_1.Utils.cloneDeep(options);
+    const subQueryOptions = sequelize_1.Utils.cloneDeep(findOptions);
+    Model._injectScope(subQueryOptions);
+    Model._conformIncludes(subQueryOptions, Model);
+    if (subQueryOptions.include) {
+        Model._expandIncludeAll(subQueryOptions);
+        Model._validateIncludedElements(subQueryOptions);
+    }
+    if (findOptions.attributes && Array.isArray(findOptions.attributes)) {
+        findOptions.group = findOptions.attributes.map((attribute) => {
+            if (typeof attribute === 'string' && !attribute.includes('.') && subQueryOptions.include) {
+                return `${Model.name}.${attribute}`;
+            }
+            return attribute;
+        });
+        findOptions.raw = true;
+        findOptions.nest = true;
+    }
+    const countOptions = sequelize_1.Utils.cloneDeep(findOptions);
+    if (countOptions.attributes) {
+        countOptions.attributes = undefined;
+    }
+    countOptions.distinct = true;
+    let findAllPromise;
+    if (findOptions.where) {
+        // Paginate on distinct primary keys first, so joined HasMany rows don't eat into the limit
+        const distinctColumn = subQueryOptions.include ? `${Model.name}.${Model.primaryKeyField}` : Model.primaryKeyField;
+        findAllPromise = Model.findAll({
+            ...subQueryOptions,
+            attributes: [[Model.sequelize.literal(`DISTINCT(${distinctColumn})`), 'distinct']],
+            include: sanitizeIncludes(subQueryOptions.include),
+            subQuery: false,
+            raw: true
+        }).then((preFiltered) => {
+            if (preFiltered.length > 10000) {
+                console.error(`The query is trying to find ${preFiltered.length} records by primary key to apply pagination, this may result in poor performance. Consider optimizing the query or increasing the batch size.`);
+                console.log(options);
+                console.log(__stack);
+            }
+            findOptions.where = { [Model.primaryKeyField]: preFiltered.map((row) => row.distinct) };
+            delete findOptions.limit;
+            delete findOptions.offset;
+            return Model.findAll(findOptions);
+        });
+    }
+    else {
+        findAllPromise = Model.findAll(findOptions);
+    }
+    return Promise.all([Promise.all([countRows(Model, countOptions), findAllPromise]), summaryQueries]).then(([[count, rows], summaryValues]) => ({
+        count,
+        rows,
+        summary: summaryValues
+    }));
+}
+exports.runSequelizeFilter = runSequelizeFilter;
