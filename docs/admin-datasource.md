@@ -209,7 +209,7 @@ export function InvoicesGrid() {
 }
 ```
 
-- `RemoteOperations`: turn on only what the server runs. With the plain `findAndCountAll` runner (option A in [nestjs.md](nestjs.md)), use `filtering paging sorting` only.
+- `RemoteOperations`: turn on only what the server runs. With plain `findAndCountAll` instead of the runner ([nestjs.md](nestjs.md#without-the-runner)), use `filtering paging sorting` only.
 - Grid columns on associations (`buyer.email`) need the association in the server scope's `include` to display and to sort; filtering works either way.
 - Export with "all data" sends `isLoadingAll=true`, and the server drops the limit.
 

@@ -4,7 +4,7 @@ Turns an HTTP query string (or a parsed `qs` object) into Sequelize `where`, `or
 
 This is the Mandaris fork of [segemun/sequelize-search-builder](https://github.com/segemun/sequelize-search-builder). It has diverged a lot from upstream: the filter grammar, search across associations, grouping and summaries are all fork-only. Don't use the upstream docs.
 
-- [Server integration (NestJS)](docs/nestjs.md): decorator, response interceptor, the `runSequelizeFilter` runner.
+- [Server integration (NestJS)](docs/nestjs.md): decorator, runner, response interceptor.
 - [Admin integration (DevExtreme DataSource)](docs/admin-datasource.md): a `CustomStore` that talks to the server.
 
 ## Installation
@@ -21,7 +21,7 @@ This tracks `master`. Changes on `master` stay backwards compatible, so `yarn up
 
 ### Requirements
 
-- **Sequelize 6.32.x.** The builder calls private Model methods (`_injectScope`, `_conformIncludes`, `_expandIncludeAll`, `_validateIncludedElements`) and Sequelize's query generator to build subqueries. Other minor versions may break it.
+- **Sequelize 6**, as a peer dependency (version range in `package.json`). The builder and the runner call private Model methods (`_injectScope`, `_conformIncludes`, `_expandIncludeAll`, `_validateIncludedElements`) and Sequelize's query generator, so check a Sequelize upgrade against a consuming project before relying on it.
 - **MySQL or Postgres.** Both run in production through the marketplace API.
 - `qs`, to parse on the server and serialize on the client.
 
@@ -58,7 +58,31 @@ The second argument can also be a raw query string (`'?filter[name][=]=John'`); 
 | `getParanoid()` | `false` to include soft-deleted rows, else `undefined` | `deleted` |
 | `getFullQuery()` | `{ where, order, limit, offset }` | the four above |
 
-`getGroupQuery()`, `getSummaryQueries()` and `getAttributes()` only describe what to compute. Running them needs the `runSequelizeFilter` runner, see [docs/nestjs.md](docs/nestjs.md).
+`getGroupQuery()`, `getSummaryQueries()` and `getAttributes()` only describe what to compute. `runSequelizeFilter` runs them:
+
+```ts
+import { runSequelizeFilter } from 'sequelize-search-builder';
+
+const result = await runSequelizeFilter(Invoice.scope('admin'), {
+    attributes: search.getAttributes(),
+    where: search.getWhereQuery() ?? undefined,
+    order: search.getOrderQuery() ?? undefined,
+    limit: search.getLimitQuery() ?? undefined,
+    offset: search.getOffsetQuery() ?? undefined,
+    paranoid: search.getParanoid()
+}, search.getSummaryQueries(), search.getGroupQuery());
+// { rows, count, summary }, or { groups, summary } when grouping
+```
+
+Or as a static method on every model, after one side-effect import at startup:
+
+```ts
+import 'sequelize-search-builder/register';
+
+Invoice.scope('admin').runSequelizeFilter(options, summary, groupInfo);
+```
+
+What it does is described in [docs/nestjs.md](docs/nestjs.md#4-the-runner).
 
 ### Config
 
@@ -112,7 +136,7 @@ Values are coerced by column type: `BOOLEAN` becomes `value === 'true'`, `INTEGE
 | `contains` | `like` | `LIKE '%value%'` (`%` and `_` in the value are escaped) |
 | `notcontains` | | `NOT LIKE '%value%'` |
 | `startswith` | | `LIKE 'value%'` |
-| `endswith` | | currently `LIKE '%value%'`, same as `contains` (known bug) |
+| `endswith` | | `LIKE '%value'` |
 
 A field with two operators (`{ age: { gt: 1, lt: 5 } }`) is not supported. Combine with `and` instead. Keys that are neither a column nor an association path are ignored.
 
@@ -211,7 +235,7 @@ These params match DevExtreme's `loadOptions`, so a `CustomStore` can forward th
 
 ### Other params
 
-- `dataField`: one column name or an array. Returned by `getAttributes()`; the runner selects only those columns, groups by them and returns raw rows. Useful for distinct-value lists such as header filters and lookups. With `dataField` and no `limit` there is no limit.
+- `dataField`: one column name or an array. Returned by `getAttributes()`; the runner selects only those columns, groups by them and returns raw rows. Useful for distinct-value lists such as header filters and lookups. With `dataField` and no `limit` there is no limit. On a scope with `separate: true` includes, see the caveat in [docs/nestjs.md](docs/nestjs.md#4-the-runner).
 - `deleted=true`: `getParanoid()` returns `false`, so soft-deleted rows are included.
 
 ## Security notes

@@ -18,7 +18,7 @@ In `tr-marketplace-api`, these live in:
 | Result interface | `src/common/interfaces/sequelize-filter.interface.ts` |
 | Decorator and `buildSequelizeFilter` | `src/common/decorators/sequelize-filter.decorator.ts` |
 | Response interceptor | `src/common/interceptors/admin-pagination.interceptor.ts` |
-| `runSequelizeFilter` runner | `patches/sequelize+6.32.1.patch` (patch-package) |
+| Runner registration | `src/extensions.ts` (`import 'sequelize-search-builder/register'`) |
 
 ## 1. Result interface
 
@@ -155,11 +155,37 @@ if (filter.whereQuery) {
 
 ## 4. The runner
 
-Pick one.
+`runSequelizeFilter` ships with this package. Use it as a function:
 
-### Option A: paging, filtering and sorting only
+```ts
+import { runSequelizeFilter } from 'sequelize-search-builder';
 
-No patch needed. Grouping, summaries and `dataField` are ignored.
+return runSequelizeFilter(Invoice.scope('admin'), options, filter.summary, filter.groupInfo);
+```
+
+or register it once as a static method on every model, which is what the service above uses. Import it at the very start of every entry point (app, worker, scripts) that calls it. The marketplace API does this in `src/extensions.ts`, which `main.ts` and `worker.ts` import first:
+
+```ts
+import 'sequelize-search-builder/register';
+```
+
+The static is typed as `Promise<{ rows; count; summary }>`. With `groupInfo.groups` set it resolves to `{ groups, summary }`; the function export has the exact union type, `RunSequelizeFilterResult`.
+
+What it does:
+
+- **No grouping, with a `where`:** first selects `DISTINCT` primary keys with the `where`, the scope's includes (columns stripped), `order`, `limit` and `offset`, then loads the full rows for those keys. This keeps `limit` correct when `HasMany` includes multiply rows. It logs a warning with a stack trace when more than 10,000 keys come back.
+- **No grouping, no `where`:** a plain `findAll`.
+- In both cases it runs a distinct `count` and one aggregate per `totalSummary` entry in parallel. Returns `{ rows, count, summary }`, `summary` being an array in the order of `totalSummary`.
+- **`dataField` set:** selects and groups by only those columns, returns raw nested rows.
+- **Grouping:** one `GROUP BY` over the group fields with a count and the `groupSummary` aggregates, nested into DevExtreme group objects `{ key, count, summary, items }`. On Postgres, `order` columns are wrapped in `MAX()` / `MIN()` so they are valid with `GROUP BY`. Returns `{ groups, summary }`.
+
+The count qualifies its column with the model name whenever the scope has includes (`COUNT(DISTINCT(Invoice.id))`), so counts on scopes with joins aren't ambiguous.
+
+**Caveat, `dataField` on scopes with `separate: true` includes:** Sequelize adds the include's source key to the selected attributes, which breaks the `GROUP BY` (MySQL `ONLY_FULL_GROUP_BY`, Postgres). The marketplace API patches this in Sequelize (`&& !options.raw` in `_validateIncludedElement`, `patches/sequelize+6.32.1.patch`). Without that patch, use a scope without `separate` includes for those endpoints.
+
+### Without the runner
+
+If you only need filtering, sorting and paging, `findAndCountAll` is enough:
 
 ```ts
 async findAll(filter: SequelizeFilterResult) {
@@ -175,34 +201,7 @@ async findAll(filter: SequelizeFilterResult) {
 }
 ```
 
-Turn grouping and summaries off in the grid (`<RemoteOperations filtering paging sorting />`, no `grouping`, `groupPaging` or `summary`).
-
-### Option B: `runSequelizeFilter` (full DevExtreme support)
-
-`Model.runSequelizeFilter(options, summary, groupInfo)` is **not part of this package**. It is a static method added to Sequelize's `Model` by the API's patch-package patch, `tr-marketplace-api/patches/sequelize+6.32.1.patch`.
-
-What it does:
-
-- **No grouping:** with a `where`, it first selects `DISTINCT` primary keys with the `where`, the scope's includes (columns stripped), `order`, `limit` and `offset`, then loads the full rows for those keys. This keeps `limit` correct when `HasMany` includes multiply rows. It logs a warning with a stack trace when more than 10,000 keys come back. In parallel it runs a distinct `count` and one aggregate per `totalSummary` entry. Returns `{ rows, count, summary }`, `summary` being an array in the order of `totalSummary`.
-- **`dataField` set:** selects and groups by only those columns, returns raw nested rows.
-- **Grouping:** one `GROUP BY` over the group fields with a count and the `groupSummary` aggregates, nested into DevExtreme group objects `{ key, count, summary, items }`. On Postgres, `order` columns are wrapped in `MAX()` / `MIN()` so they are valid with `GROUP BY`. Returns `{ groups, summary }`.
-
-To use it in another project, install `patch-package` (`"postinstall": "patch-package"`) and port these hunks of the patch. They are what the runner needs:
-
-- `lib/model.js`, `count()`: `if (options.include || this._scope.include)` (qualify the count column when the scope has includes)
-- `lib/model.js`, `count()`: the `countWithOrder` option (keep `order` for grouped counts)
-- `lib/model.js`: the new `_buildGroupedData` and `runSequelizeFilter` static methods
-- `types/model.d.ts`: the `runSequelizeFilter` declaration
-- `lib/model.js`, `_validateIncludedElement`: `&& !options.raw` on the `separate` source-key push (only needed with `dataField` on models with `separate` includes)
-
-The same patch also carries changes unrelated to the builder. Leave them out unless you want them:
-
-- Postgres `defaultVersion` set to `8.0.2` (for Redshift)
-- `scope()` copying `class-transformer` metadata to the scoped class (requires `class-transformer`)
-- unique keys created by `sync()`
-- `afterFind` hooks running after `separate` includes load, `include.loadWhen`, `rejectOnEmpty` not cascading into optional `separate` includes
-
-The patch is written against Sequelize **6.32.1** exactly. Pin that version (`"sequelize": "6.32.1"`, plus a `resolutions` entry if other packages pull a different one), or patch-package fails on install.
+Grouping, summaries and `dataField` are then ignored, so turn them off in the grid (`<RemoteOperations filtering paging sorting />`).
 
 ## 5. Response interceptor
 
