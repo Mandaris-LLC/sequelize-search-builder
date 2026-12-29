@@ -87,6 +87,75 @@ function sanitizeIncludes(includes = []) {
         return clean;
     });
 }
+const MAX_REFERENCE_DEPTH = 8;
+/**
+ * Collects every piece of text a where or an order can name a joined table with: keys such as `$athlete.name$`,
+ * column references, raw SQL and the parts of an order entry. Returns false when a part cannot be read as text
+ * (a model class in an order entry), so the caller keeps every join.
+ */
+function collectReferences(value, into, depth = 0) {
+    if (value === null || value === undefined || depth > MAX_REFERENCE_DEPTH) {
+        return true;
+    }
+    if (typeof value === 'string') {
+        into.push(value);
+        return true;
+    }
+    if (typeof value === 'function') {
+        return false;
+    }
+    if (typeof value !== 'object' || value instanceof Date || Buffer.isBuffer(value)) {
+        return true;
+    }
+    if (Array.isArray(value)) {
+        // An order entry such as ['game', 'home_team', 'name', 'DESC'] names the join by its path
+        into.push(value.filter((part) => typeof part === 'string').join('.'));
+        return value.every((part) => collectReferences(part, into, depth + 1));
+    }
+    if (typeof value.as === 'string') {
+        // An include or an association used in an order entry
+        into.push(`${value.as}.`);
+        return true;
+    }
+    const keys = [...Object.keys(value), ...Object.getOwnPropertySymbols(value)];
+    return keys.every((key) => {
+        if (typeof key === 'string') {
+            into.push(key);
+        }
+        return collectReferences(value[key], into, depth + 1);
+    });
+}
+function isReferenced(path, text) {
+    return [path.join('.'), path.join('->')].some((alias) => text.includes(`${alias}.`) || text.includes(`${alias}\``));
+}
+/**
+ * Drops the joins that cannot change which rows match: optional ones that nothing in `clauses` (the where, the order)
+ * refers to, in themselves or in a join below them. Used for the count and for the query that picks the primary keys
+ * of a page, where the joined columns themselves are not read. A join that stays keeps everything below it: Sequelize
+ * would add a missing nested join back from the scope of the joined model, with all its columns.
+ */
+function neededIncludes(includes, clauses) {
+    if (!includes?.length) {
+        return includes;
+    }
+    const parts = [];
+    const readable = clauses.every((clause) => collectReferences(clause, parts));
+    if (!readable) {
+        return includes;
+    }
+    const text = parts.join('\n');
+    const isNeeded = (include, parents) => {
+        const path = [...parents, include.as];
+        if (include.required || include.right || !include.as || isReferenced(path, text)) {
+            return true;
+        }
+        return (include.include || []).some((nested) => isNeeded(nested, path));
+    };
+    return includes.filter((include) => isNeeded(include, []));
+}
+function countIncludes(includes = []) {
+    return includes.reduce((total, include) => total + 1 + countIncludes(include.include), 0);
+}
 function runGrouped(Model, options, groupInfo, summaryQueries) {
     const { groups, summary: groupSummary } = groupInfo;
     const { sequelize } = Model;
@@ -185,17 +254,45 @@ function runSequelizeFilter(SeqModel, options = {}, summary, groupInfo) {
         countOptions.attributes = undefined;
     }
     countOptions.distinct = true;
+    // The count and the primary key query read no joined column, so they leave out the joins nothing refers to.
+    // They run on the unscoped model with the scope already merged in, or the scope would add its joins back.
+    const Unscoped = Model.unscoped();
+    const joined = countIncludes(subQueryOptions.include);
+    const countInclude = neededIncludes(subQueryOptions.include, [subQueryOptions.where, subQueryOptions.having]);
+    const pageInclude = neededIncludes(subQueryOptions.include, [subQueryOptions.where, subQueryOptions.having, subQueryOptions.order]);
+    const countAll = () => countRows(Model, countOptions);
+    let countPromise;
+    if (countIncludes(countInclude) === 0 && !countOptions.group) {
+        // Nothing joined, so each row is counted once: a plain count, DISTINCT is slow over a large table
+        countPromise = countRows(Unscoped, { ...countOptions, where: subQueryOptions.where, include: undefined, distinct: false }).catch(countAll);
+    }
+    else if (countIncludes(countInclude) < joined) {
+        // Falls back to every join if a clause named a joined column in a way that was not recognised
+        countPromise = countRows(Unscoped, { ...countOptions, where: subQueryOptions.where, include: sanitizeIncludes(countInclude) }).catch(countAll);
+    }
+    else {
+        countPromise = countAll();
+    }
     let findAllPromise;
     if (findOptions.where) {
         // Paginate on distinct primary keys first, so joined HasMany rows don't eat into the limit
         const distinctColumn = subQueryOptions.include ? `${Model.name}.${Model.primaryKeyField}` : Model.primaryKeyField;
-        findAllPromise = Model.findAll({
+        const primaryKeys = (PageModel, include) => PageModel.findAll({
             ...subQueryOptions,
             attributes: [[Model.sequelize.literal(`DISTINCT(${distinctColumn})`), 'distinct']],
-            include: sanitizeIncludes(subQueryOptions.include),
+            include: sanitizeIncludes(include),
             subQuery: false,
             raw: true
-        }).then((preFiltered) => {
+        });
+        const allJoins = () => primaryKeys(Model, subQueryOptions.include);
+        let primaryKeyPromise;
+        if (countIncludes(pageInclude) < joined) {
+            primaryKeyPromise = primaryKeys(Unscoped, pageInclude).catch(allJoins);
+        }
+        else {
+            primaryKeyPromise = allJoins();
+        }
+        findAllPromise = primaryKeyPromise.then((preFiltered) => {
             if (preFiltered.length > 10000) {
                 console.error(`The query is trying to find ${preFiltered.length} records by primary key to apply pagination, this may result in poor performance. Consider optimizing the query or increasing the batch size.`);
                 console.log(options);
@@ -210,7 +307,7 @@ function runSequelizeFilter(SeqModel, options = {}, summary, groupInfo) {
     else {
         findAllPromise = Model.findAll(findOptions);
     }
-    return Promise.all([Promise.all([countRows(Model, countOptions), findAllPromise]), summaryQueries]).then(([[count, rows], summaryValues]) => ({
+    return Promise.all([Promise.all([countPromise, findAllPromise]), summaryQueries]).then(([[count, rows], summaryValues]) => ({
         count,
         rows,
         summary: summaryValues
