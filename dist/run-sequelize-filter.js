@@ -2,6 +2,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.runSequelizeFilter = void 0;
 const sequelize_1 = require("sequelize");
+const summary_builder_1 = require("./summary-builder");
 /**
  * Model.count() with two changes:
  * - the count column is qualified with the model name when the model's scope has includes, not only when options.include is set
@@ -228,6 +229,10 @@ function runSequelizeFilter(SeqModel, options = {}, summary, groupInfo) {
     Error.stackTraceLimit = 100;
     const __stack = new Error().stack;
     Error.stackTraceLimit = __limit;
+    // Checked here too: a caller can hand over totals that never went through the builder, and the function name goes into the SQL as it is.
+    for (const total of [...Object.values(summary || {}), ...Object.values(groupInfo?.summary || {})]) {
+        (0, summary_builder_1.assertSummary)(total.field, total.function);
+    }
     const summaryQueries = Promise.all(Object.keys(summary || {}).map((type) => Model.aggregate(summary[type].field, summary[type].function, {
         where: options.where,
         distinct: summary[type].function == 'count' || options.distinct,

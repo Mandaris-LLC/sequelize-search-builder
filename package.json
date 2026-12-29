@@ -1,7 +1,7 @@
 {
   "name": "sequelize-search-builder",
   "description": "Parses HTTP search requests into Sequelize queries, with DevExtreme grouping and summaries",
-  "version": "0.12.2",
+  "version": "0.12.3",
   "author": "Mandaris LLC",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -64,7 +64,7 @@
   },
   "scripts": {
     "build": "tsc",
-    "test": "tsc && mocha test/run-sequelize-filter.test.js",
+    "test": "tsc && mocha test/run-sequelize-filter.test.js test/summary.test.js",
     "postinstall": "node postinstall.js",
     "install-husky": "husky install"
   }

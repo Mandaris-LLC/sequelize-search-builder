@@ -1,5 +1,7 @@
 import { DataTypes, FindAndCountOptions, ModelStatic, Utils } from 'sequelize';
 
+import { assertSummary } from './summary-builder';
+
 export interface SummaryInfo {
     [key: string]: { field: string; function: string };
 }
@@ -268,6 +270,11 @@ export function runSequelizeFilter<M = any>(
     Error.stackTraceLimit = 100;
     const __stack = new Error().stack;
     Error.stackTraceLimit = __limit;
+
+    // Checked here too: a caller can hand over totals that never went through the builder, and the function name goes into the SQL as it is.
+    for (const total of [...Object.values(summary || {}), ...Object.values(groupInfo?.summary || {})]) {
+        assertSummary(total.field, total.function);
+    }
 
     const summaryQueries: Promise<number[]> = Promise.all(
         Object.keys(summary || {}).map((type) =>
