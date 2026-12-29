@@ -193,6 +193,63 @@ function countIncludes(includes: any[] = []): number {
     return includes.reduce((total, include) => total + 1 + countIncludes(include.include), 0);
 }
 
+/**
+ * Whether a join can return a row of the model more than once. Only a BelongsTo on the primary key of its target
+ * cannot. A HasOne can: nothing in the database stops a second row.
+ */
+function canRepeatRows(includes: any[] = []): boolean {
+    return includes.some((include) => {
+        if (include.separate) {
+            return false;
+        }
+        const { association } = include;
+        const isSingle = association?.associationType === 'BelongsTo' && association.targetKey === association.target?.primaryKeyAttribute;
+        return !isSingle || canRepeatRows(include.include);
+    });
+}
+
+/**
+ * The order for a query grouped by primary key. A column has to be reduced to one value per key there: the lowest
+ * when ascending, the highest when descending. Entries that are not plain column names (raw SQL, functions, models,
+ * JSON paths) stay as they are.
+ */
+function orderPerKey(Model: any, order: any, includes: any[] = []): any {
+    if (!Array.isArray(order)) {
+        return order;
+    }
+    const { sequelize } = Model;
+    return order.map((entry: any) => {
+        const parts = Array.isArray(entry) ? [...entry] : [entry];
+        if (!parts.length || !parts.every((part) => typeof part === 'string')) {
+            return entry;
+        }
+        const direction = parts.length > 1 && /^(asc|desc)$/i.test(parts[parts.length - 1]) ? parts.pop() : 'ASC';
+        const column = parts.pop();
+
+        let target = Model;
+        let level = includes;
+        for (const as of parts) {
+            const include = level.find((candidate) => candidate.as === as);
+            if (!include) {
+                return entry;
+            }
+            target = include.model;
+            level = include.include || [];
+        }
+        const attribute = target?.rawAttributes?.[column];
+        if (!attribute) {
+            return entry;
+        }
+        if (!parts.length && sequelize.options.dialect === 'postgres') {
+            // Postgres accepts the model's own columns next to its primary key, and has no MIN() for booleans or uuids
+            return entry;
+        }
+        const alias = parts.length ? parts.join('->') : Model.name;
+        const reduce = /^desc$/i.test(direction) ? 'MAX' : 'MIN';
+        return [sequelize.fn(reduce, sequelize.col(`${alias}.${attribute.field || column}`)), direction];
+    });
+}
+
 function runGrouped(Model: any, options: any, groupInfo: GroupInfo, summaryQueries: Promise<number[]>) {
     const { groups, summary: groupSummary } = groupInfo;
     const { sequelize } = Model;
@@ -281,8 +338,10 @@ export function runSequelizeFilter<M = any>(
             Model.aggregate(summary![type].field, summary![type].function, {
                 where: options.where,
                 distinct: summary![type].function == 'count' || options.distinct,
-                logging: options.logging
-            })
+                logging: options.logging,
+                // The scope's joins stay, their columns do not: next to an aggregate, Postgres and strict MySQL refuse them
+                includeIgnoreAttributes: false
+            } as any)
         )
     );
 
@@ -336,24 +395,26 @@ export function runSequelizeFilter<M = any>(
 
     let findAllPromise: Promise<any[]>;
     if (findOptions.where) {
-        // Paginate on distinct primary keys first, so joined HasMany rows don't eat into the limit
-        const distinctColumn = subQueryOptions.include ? `${Model.name}.${Model.primaryKeyField}` : Model.primaryKeyField;
-        const primaryKeys = (PageModel: any, include: any[] | undefined): Promise<{ distinct: unknown }[]> =>
+        // Paginate on primary keys first, so joined HasMany rows don't eat into the limit. Grouped rather than DISTINCT:
+        // Postgres and strict MySQL refuse to order a DISTINCT query by a column it does not select.
+        const keyColumn = Model.sequelize.col(`${Model.name}.${Model.primaryKeyField}`);
+        const primaryKeys = (PageModel: any, include: any[] | undefined): Promise<{ key: unknown }[]> =>
             PageModel.findAll({
                 ...subQueryOptions,
-                attributes: [[Model.sequelize.literal(`DISTINCT(${distinctColumn})`), 'distinct']],
+                ...(canRepeatRows(include) ? { group: [keyColumn], order: orderPerKey(Model, subQueryOptions.order, include) } : {}),
+                attributes: [[keyColumn, 'key']],
                 include: sanitizeIncludes(include),
                 subQuery: false,
                 raw: true
             });
         const allJoins = () => primaryKeys(Model, subQueryOptions.include);
-        let primaryKeyPromise: Promise<{ distinct: unknown }[]>;
+        let primaryKeyPromise: Promise<{ key: unknown }[]>;
         if (countIncludes(pageInclude) < joined) {
             primaryKeyPromise = primaryKeys(Unscoped, pageInclude).catch(allJoins);
         } else {
             primaryKeyPromise = allJoins();
         }
-        findAllPromise = primaryKeyPromise.then((preFiltered: { distinct: unknown }[]) => {
+        findAllPromise = primaryKeyPromise.then((preFiltered: { key: unknown }[]) => {
             if (preFiltered.length > 10000) {
                 console.error(
                     `The query is trying to find ${preFiltered.length} records by primary key to apply pagination, this may result in poor performance. Consider optimizing the query or increasing the batch size.`
@@ -361,7 +422,7 @@ export function runSequelizeFilter<M = any>(
                 console.log(options);
                 console.log(__stack);
             }
-            findOptions.where = { [Model.primaryKeyField]: preFiltered.map((row) => row.distinct) };
+            findOptions.where = { [Model.primaryKeyField]: preFiltered.map((row) => row.key) };
             delete findOptions.limit;
             delete findOptions.offset;
             return Model.findAll(findOptions);

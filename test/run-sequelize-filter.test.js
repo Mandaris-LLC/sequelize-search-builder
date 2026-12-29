@@ -10,21 +10,24 @@ const { runSequelizeFilter } = require('../dist/run-sequelize-filter');
 const copy = (includes) => includes.map((include) => ({ ...include, include: include.include ? copy(include.include) : undefined }));
 
 // The includes of a typical admin scope: three optional ones, one of them nested, and one that filters.
-const scopeIncludes = () => [
+const defaultIncludes = () => [
     { as: 'athlete' },
     { as: 'team' },
     { as: 'game', include: [{ as: 'home_team' }] },
     { as: 'owner', required: true },
 ];
 
-function standIn({ failReduced = false } = {}) {
+function standIn({ failReduced = false, dialect = 'mysql', scopeIncludes = defaultIncludes } = {}) {
     const asked = [];
+    const keyQueries = [];
+    const totals = [];
     const names = (includes = []) => includes.map((include) => (include.include && include.include.length ? `${include.as}(${names(include.include)})` : include.as)).join(',');
     const make = (scoped) => ({
         name: 'Item',
         primaryKeyField: 'id',
+        rawAttributes: { id: {}, created_at: {}, status: { field: 'item_status' } },
         _scope: scoped ? { include: scopeIncludes() } : {},
-        sequelize: { literal: (val) => ({ val }), constructor: {}, options: { dialect: 'mysql' } },
+        sequelize: { col: (col) => ({ col }), fn: (fn, ...args) => ({ fn, args }), constructor: {}, options: { dialect } },
         _injectScope(options) {
             if (scoped) {
                 // As Sequelize does: what the options name already stays, the scope adds the rest.
@@ -42,15 +45,20 @@ function standIn({ failReduced = false } = {}) {
             const keys = Array.isArray(options.attributes) && Array.isArray(options.attributes[0]);
             if (keys) {
                 asked.push({ query: 'keys', scoped, joins: names(options.include) });
+                keyQueries.push(options);
                 if (failReduced && !scoped) {
                     return Promise.reject(new Error("Unknown column 'name' in 'where clause'"));
                 }
-                return Promise.resolve([{ distinct: 1 }, { distinct: 2 }]);
+                return Promise.resolve([{ key: 1 }, { key: 2 }]);
             }
             asked.push({ query: 'rows', scoped, where: options.where });
             return Promise.resolve([{ id: 1 }, { id: 2 }]);
         },
         aggregate(column, fn, options) {
+            if (fn !== 'count') {
+                totals.push(options);
+                return Promise.resolve(7);
+            }
             const copyOptions = { ...options };
             this._injectScope(copyOptions);
             asked.push({ query: 'count', scoped, column, distinct: Boolean(options.distinct), joins: names(copyOptions.include) });
@@ -60,7 +68,7 @@ function standIn({ failReduced = false } = {}) {
             return Promise.resolve(2);
         },
     });
-    return { Model: make(true), asked, of: (query) => asked.filter((entry) => entry.query === query) };
+    return { Model: make(true), asked, keyQueries, totals, of: (query) => asked.filter((entry) => entry.query === query) };
 }
 
 describe('runSequelizeFilter', () => {
@@ -119,6 +127,51 @@ describe('runSequelizeFilter', () => {
         });
     });
 
+    describe('the primary key query of a page', () => {
+        const category = { primaryKeyAttribute: 'id', rawAttributes: { name: {} } };
+        const belongsTo = () => [{ as: 'category', required: true, model: category, association: { associationType: 'BelongsTo', targetKey: 'id', target: category } }];
+        const hasMany = () => [{ as: 'tags', required: true, model: { rawAttributes: { label: { field: 'tag_label' } } }, association: { associationType: 'HasMany' } }];
+        const order = [['status', 'desc'], ['created_at', 'ASC']];
+
+        it('keeps the order and does not group when no join can repeat a row', async () => {
+            const { Model, keyQueries } = standIn({ scopeIncludes: belongsTo });
+            await runSequelizeFilter(Model, { where: {}, order, limit: 50 });
+
+            expect(keyQueries[0].attributes).to.deep.equal([[{ col: 'Item.id' }, 'key']]);
+            expect(keyQueries[0].group).to.equal(undefined);
+            expect(keyQueries[0].order).to.deep.equal(order);
+        });
+
+        it('groups by the key and orders by one value per key when a join can repeat a row', async () => {
+            const { Model, keyQueries } = standIn({ scopeIncludes: hasMany });
+            const raw = { val: 'RAND()' };
+            await runSequelizeFilter(Model, { where: {}, order: [...order, ['tags', 'label', 'desc'], raw], limit: 50 });
+
+            expect(keyQueries[0].group).to.deep.equal([{ col: 'Item.id' }]);
+            expect(keyQueries[0].order).to.deep.equal([
+                [{ fn: 'MAX', args: [{ col: 'Item.item_status' }] }, 'desc'],
+                [{ fn: 'MIN', args: [{ col: 'Item.created_at' }] }, 'ASC'],
+                [{ fn: 'MAX', args: [{ col: 'tags.tag_label' }] }, 'desc'],
+                raw,
+            ]);
+        });
+
+        it("leaves the model's own columns as they are on Postgres", async () => {
+            const { Model, keyQueries } = standIn({ dialect: 'postgres', scopeIncludes: hasMany });
+            await runSequelizeFilter(Model, { where: {}, order: [...order, ['tags', 'label', 'asc']], limit: 50 });
+
+            expect(keyQueries[0].order).to.deep.equal([...order, [{ fn: 'MIN', args: [{ col: 'tags.tag_label' }] }, 'asc']]);
+        });
+    });
+
+    it('leaves the columns of the joins out of a total', async () => {
+        const { Model, totals } = standIn();
+        const result = await runSequelizeFilter(Model, { limit: 50 }, { total: { field: 'Item.total', function: 'sum' } });
+
+        expect(totals[0].includeIgnoreAttributes).to.equal(false);
+        expect(result.summary).to.deep.equal([7]);
+    });
+
     describe('count without joins', () => {
         it('is a plain count, not a distinct one, when no join is left', async () => {
             const asked = [];
@@ -126,7 +179,7 @@ describe('runSequelizeFilter', () => {
                 name: 'Tag',
                 primaryKeyField: 'id',
                 _scope: {},
-                sequelize: { literal: (val) => ({ val }), constructor: {}, options: { dialect: 'mysql' } },
+                sequelize: { col: (col) => ({ col }), constructor: {}, options: { dialect: 'mysql' } },
                 _injectScope() {},
                 _conformIncludes() {},
                 runHooks: () => Promise.resolve(),
