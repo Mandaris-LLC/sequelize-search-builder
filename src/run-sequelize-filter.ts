@@ -151,8 +151,14 @@ function collectReferences(value: any, into: string[], depth = 0): boolean {
     });
 }
 
+const NAME_CHARACTER = 'A-Za-z0-9_';
+
+/** Whether the text names the join: its path as a whole name, followed by a column. `home_team.name` does not name `team`. */
 function isReferenced(path: string[], text: string) {
-    return [path.join('.'), path.join('->')].some((alias) => text.includes(`${alias}.`) || text.includes(`${alias}\``));
+    return [path.join('.'), path.join('->')].some((alias) => {
+        const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`(^|[^${NAME_CHARACTER}])${escaped}[.\`]`).test(text);
+    });
 }
 
 /**

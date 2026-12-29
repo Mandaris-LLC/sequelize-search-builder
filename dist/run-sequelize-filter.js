@@ -125,8 +125,13 @@ function collectReferences(value, into, depth = 0) {
         return collectReferences(value[key], into, depth + 1);
     });
 }
+const NAME_CHARACTER = 'A-Za-z0-9_';
+/** Whether the text names the join: its path as a whole name, followed by a column. `home_team.name` does not name `team`. */
 function isReferenced(path, text) {
-    return [path.join('.'), path.join('->')].some((alias) => text.includes(`${alias}.`) || text.includes(`${alias}\``));
+    return [path.join('.'), path.join('->')].some((alias) => {
+        const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`(^|[^${NAME_CHARACTER}])${escaped}[.\`]`).test(text);
+    });
 }
 /**
  * Drops the joins that cannot change which rows match: optional ones that nothing in `clauses` (the where, the order)
